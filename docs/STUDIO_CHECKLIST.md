@@ -38,6 +38,7 @@ Each phase ships as its own PR. A box is ticked only when it's built **and** tes
 - [x] Photos: multi-upload straight to Cloudinary, progress per file, drop files onto the section
 - [x] Photos: caption, reorder (drag and arrows), delete, copy the markdown snippet
 - [x] Videos: direct upload (100 MB or less), caption, reorder, delete
+- [x] Over-limit files made smaller in the browser first: photos, cover and chapter images resized to what Cloudinary keeps; videos over 100 MB re-encoded to 1080p H.264 (tested in Chrome on generated 20 MB / 69 MB images and a 36 MB 4K video)
 - [x] Embeds: paste code, validate with the model's check, preview, caption, reorder, delete
 - [x] Blog Post: Media shows the photo library only (the live page shows no gallery, videos or embeds); existing videos and embeds are kept
 - [x] Tests: forged upload references refused, embed validation, ownership checks

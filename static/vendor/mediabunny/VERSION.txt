@@ -1,0 +1,9 @@
+Mediabunny 1.66.8 (MPL-2.0) - https://mediabunny.dev
+Copied unmodified from the npm packages, with their integrity:
+- mediabunny.min.js: mediabunny@1.66.8 dist/bundles/mediabunny.min.cjs (renamed .js)
+  sha512-/1FZuI/nWLOxvDSNTyTh5dYaVenQvAzfBm3c+jkVCiaPeuR1rSoEKS5plM8l8cJxp2TLD3BhNNtYVp4lHkh4Og==
+- mediabunny-aac-encoder.min.js: @mediabunny/aac-encoder@1.66.8 dist/bundles/mediabunny-aac-encoder.min.js
+  sha512-5hmiSA0KRHbQh8K+xvVBIjzfLQUckiNPpv8Kw9DQ7tbj0xZlTHsx9VMblF11afxnHjcsYdIHQRh+MV5djPbFCA==
+Used by static/studio/kit.js to compress videos over the Cloudinary limit in the browser. They define the
+globals Mediabunny and MediabunnyAacEncoder; the AAC encoder (FFmpeg compiled to WASM) loads only for
+uncompressed sound in a browser without its own AAC encoder. Both are under the licence in LICENSE.
