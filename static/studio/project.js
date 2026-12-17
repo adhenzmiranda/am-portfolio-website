@@ -88,7 +88,7 @@
         kit.chips(t, 'technologies', CH.technologies)),
       h('section', { class: 'ed-card' },
         h('h2', { class: 'ed-card__title', text: 'Cover image' }),
-        kit.imageField(t, 'thumbnail_image', null, { wide: true, maxMb: CH.maxImageMb,
+        kit.imageField(t, 'thumbnail_image', null, { wide: true, maxMb: CH.maxImageMb, box: CH.imageBoxes.thumbnail_image,
           hint: 'Shown on project cards and beside the description. Cropped to 16:9 (600 × 338).' })),
       h('section', { class: 'ed-card st-danger' },
         h('h2', { class: 'ed-card__title', text: 'Delete project' }),
@@ -225,7 +225,7 @@
       kit.input(t, 'teaser', { line: true, label: 'One-line summary (shown on the collapsed chapter)', maxlength: 200 }),
       kit.input(t, 'body', { label: 'Chapter text (markdown)', rows: 8, inputClass: 'st-md' }),
       kit.input(t, 'takeaways_raw', { label: 'Key takeaways (one per line, optional)', rows: 3 }),
-      kit.imageField(t, 'image', 'Chapter image (optional)', { wide: true, maxMb: CH.maxImageMb }),
+      kit.imageField(t, 'image', 'Chapter image (optional)', { wide: true, maxMb: CH.maxImageMb, box: CH.imageBoxes.card }),
       kit.input(t, 'visual_placeholder', { label: 'Placeholder text for a diagram to add later (optional)', maxlength: 200 }),
       h('div', { class: 'ed-qcard__bar' },
         h('div', { class: 'ed-tools' }, kit.arrows(ids, i, 'chapter', reorderCards)),
@@ -339,19 +339,29 @@
         row.classList.add('is-error');
         row.appendChild(kit.iconButton('✕', 'Dismiss', function () { row.parentNode.removeChild(row); }));
       }
-      var mb = file.size / (1024 * 1024);
       if ((file.type || '').indexOf(type) !== 0) { fail('Not a ' + NOUN[kind][0] + ' file.'); return; }
-      if (mb > max) {
-        fail(mb.toFixed(0) + ' MB: Cloudinary’s free plan allows up to ' + max + ' MB per ' + NOUN[kind][0] + '. ' +
-             (kind === 'videos' ? 'Compress it first (for example with HandBrake).' : 'Export it smaller (for example a JPEG under 4000 px wide).'));
-        return;
-      }
+      // One file at a time, so a batch of big files isn't decoded all at once.
       chain = chain.then(function () {
-        status.textContent = 'Uploading… 0%';
-        kit.setSave('busy', 'Uploading…');
-        return kit.directUpload(mediaPath(kind) + 'sign/', file, function (pct) {
-          bar.value = pct;
-          status.textContent = 'Uploading… ' + pct + '%';
+        var big = file.size > max * 1024 * 1024;
+        var resized = '';
+        kit.setSave('busy', big ? 'Compressing…' : 'Uploading…');
+        status.textContent = big ? (kind === 'videos' ? 'Compressing… 0%' : 'Resizing…') : '';
+        var ready = kind === 'videos'
+          ? kit.shrinkVideo(file, { maxMb: max, onProgress: function (pct) { bar.value = pct; status.textContent = 'Compressing… ' + pct + '%'; } })
+          : kit.shrinkImage(file, { maxMb: max, box: CH.imageBoxes.photos });
+        return ready.then(function (upload) {
+          if (upload.size > max * 1024 * 1024) {
+            throw new Error(kit.sizeText(upload.size) + ': Cloudinary’s free plan allows up to ' + max + ' MB per ' + NOUN[kind][0] +
+                            ', and this one couldn’t be made smaller here. ' +
+                            (kind === 'videos' ? 'Compress it first (for example with HandBrake).' : 'Export it smaller (for example a JPEG under 4000 px wide).'));
+          }
+          if (upload !== file) { resized = ' (' + kit.sizeText(file.size) + ' → ' + kit.sizeText(upload.size) + ')'; }
+          bar.value = 0;
+          status.textContent = 'Uploading… 0%' + resized;
+          return kit.directUpload(mediaPath(kind) + 'sign/', upload, function (pct) {
+            bar.value = pct;
+            status.textContent = 'Uploading… ' + pct + '%' + resized;
+          });
         }).then(function (ref) {
           status.textContent = 'Saving…';
           return kit.api(mediaPath(kind) + 'new/', { body: { ref: ref } });
@@ -465,7 +475,7 @@
         kit.note(note),
         h('div', { class: 'ed-add' },
           h('label', { class: 'btn btn--primary ed-btn', for: file.id, text: 'Upload ' + NOUN[kind][1] }), file,
-          h('span', { class: 'ed-hint', text: 'or drop files here · up to ' + CH.maxUploadMb[kind] + ' MB each' }))),
+          h('span', { class: 'ed-hint', text: 'or drop files here · anything over ' + CH.maxUploadMb[kind] + ' MB is made smaller for you first' }))),
       list);
     // Drop files from your computer onto the section to upload them.
     section.addEventListener('dragover', function (e) {

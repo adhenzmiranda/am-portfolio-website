@@ -9,6 +9,8 @@
  * - kit.act(path, body, {confirm})    structural changes (add, delete, move), then refresh
  * - kit.dragHandle / arrows / enableDrag   reordering by mouse or buttons
  * - kit.directUpload(signPath, file, onProgress)   browser -> Cloudinary upload, resolves with the signed reference
+ * - kit.shrinkImage(file, {maxMb, box}) / shrinkVideo(file, {maxMb, onProgress})   make a file that's over
+ *   Cloudinary's free-plan limit fit, in the browser; a file within it comes back as it is
  *
  * A "target" names what a field edits: { path: 'projects/5/', item: obj, locked: false }.
  * Optional: locked can be function(field) for per-field locks; keep: ['questions'] lists fields
@@ -49,6 +51,149 @@
 
   var uid = 0;
   function nextId() { uid += 1; return 'st-f' + uid; }
+
+  // ---- making big files fit Cloudinary's free plan, in the browser, before they're uploaded
+
+  var MB = 1024 * 1024;
+  var MAX_PIXELS = 25000000;   // Cloudinary free plan: 25 megapixels per image
+  var LONG_EDGE = 4096;        // images whose field has no box (kept at full size by Cloudinary)
+  var VIDEO_EDGE = 1920;       // the site never shows a video bigger than 1080p
+  var VIDEO_MAX_BITRATE = 10e6;   // H.264 at 10 Mbps: as good as 1080p gets on the web
+  var VIDEO_MIN_BITRATE = 1.5e6;  // below this it would look soft, so ask for a shorter cut instead
+  var AUDIO_ALLOWANCE = 320e3;    // room left for the soundtrack, which is copied as it is
+  // From <script src="kit.js" data-mediabunny="..."> in templates/studio/page.html (hashed in production).
+  var MEDIABUNNY_SRC = (document.currentScript && document.currentScript.dataset.mediabunny) || '';
+
+  function sizeText(bytes) { return (bytes / MB).toFixed(1) + ' MB'; }
+
+  function renamed(name, ext) { return (name || 'upload').replace(/\.[^.]*$/, '') + ext; }
+
+  // How much to scale a w x hgt image so it still covers `box` the way the field's Cloudinary
+  // transformation will use it: 'fill' crops to the box, so the image must cover it; 'limit' fits inside.
+  function shrinkScale(w, hgt, box) {
+    var s = !box ? LONG_EDGE / Math.max(w, hgt)
+      : box.crop === 'fill' ? Math.max(box.width / w, box.height / hgt)
+      : Math.min(box.width / w, box.height / hgt);
+    return Math.min(1, s, Math.sqrt(MAX_PIXELS / (w * hgt)));
+  }
+
+  function drawn(src, w, hgt, background) {
+    var canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = hgt;
+    var ctx = canvas.getContext('2d');
+    if (background) { ctx.fillStyle = background; ctx.fillRect(0, 0, w, hgt); }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src, 0, 0, w, hgt);
+    return canvas;
+  }
+
+  // Resolves with `file` itself when it's within Cloudinary's limits (o.maxMb, 25 megapixels), or
+  // with a resized copy: down to o.box ({width, height, crop}, the size Cloudinary keeps for that
+  // field anyway), or 4096 px on the long edge without a box. PNGs stay PNG where they fit; photos
+  // become high-quality JPEGs. GIFs, SVGs and anything the browser can't read come back unchanged,
+  // so the size check after it still applies.
+  function shrinkImage(file, o) {
+    o = o || {};
+    var maxBytes = (o.maxMb || 10) * MB;
+    var type = file.type || '';
+    if (type.indexOf('image/') !== 0 || type === 'image/gif' || type === 'image/svg+xml' || typeof createImageBitmap !== 'function') {
+      return Promise.resolve(file);
+    }
+    return createImageBitmap(file, { imageOrientation: 'from-image' }).then(function (bmp) {
+      var w = bmp.width, hgt = bmp.height;
+      if (file.size <= maxBytes && w * hgt <= MAX_PIXELS) { bmp.close(); return file; }
+      var scale = shrinkScale(w, hgt, o.box);
+      var tw = Math.max(1, Math.round(w * scale)), th = Math.max(1, Math.round(hgt * scale));
+      // Halve in steps first: one big jump down looks soft in some browsers.
+      var src = bmp, sw = w, sh = hgt;
+      while (sw > tw * 2) { sw = Math.round(sw / 2); sh = Math.round(sh / 2); src = drawn(src, sw, sh); }
+      var canvas = drawn(src, tw, th);
+      bmp.close();
+      var tries = (type === 'image/png' || type === 'image/webp')   // may be transparent
+        ? [['image/png'], ['image/webp', 0.95], ['image/jpeg', 0.92, '#fff']]
+        : [['image/jpeg', 0.92], ['image/jpeg', 0.85], ['image/jpeg', 0.75]];
+      function attempt(i, best) {
+        if (i === tries.length) { return best; }
+        var t = tries[i];
+        var from = t[2] ? drawn(canvas, tw, th, t[2]) : canvas;
+        return new Promise(function (resolve) { from.toBlob(resolve, t[0], t[1]); }).then(function (blob) {
+          if (blob && (!best || blob.size < best.size)) { best = blob; }
+          return blob && blob.size <= maxBytes ? blob : attempt(i + 1, best);
+        });
+      }
+      return attempt(0, null).then(function (blob) {
+        if (!blob) { return file; }
+        var ext = { 'image/png': '.png', 'image/webp': '.webp' }[blob.type] || '.jpg';
+        return new File([blob], renamed(file.name, ext), { type: blob.type, lastModified: Date.now() });
+      });
+    }).catch(function () { return file; });
+  }
+
+  var mediabunny = null;
+  function loadMediabunny() {
+    if (window.Mediabunny) { return Promise.resolve(window.Mediabunny); }
+    if (!mediabunny) {
+      mediabunny = new Promise(function (resolve, reject) {
+        var script = document.createElement('script');
+        script.src = MEDIABUNNY_SRC;
+        script.onload = function () { if (window.Mediabunny) { resolve(window.Mediabunny); } else { script.onerror(); } };
+        script.onerror = function () {
+          mediabunny = null;
+          reject(new Error('Couldn’t load the video compressor. Check your connection and try again.'));
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return mediabunny;
+  }
+
+  // Resolves with `file` itself when it's within o.maxMb, or with an H.264 MP4 re-encoded in this
+  // browser (WebCodecs, through static/vendor/mediabunny) to fit: at most 1920 px on the long
+  // edge, at the highest bitrate that fits (up to 10 Mbps). The soundtrack is copied untouched
+  // where MP4 can hold it. o.onProgress(percent) follows the encode. Rejects with a message when
+  // the browser can't do it, or the video is too long to fit and still look good.
+  function shrinkVideo(file, o) {
+    o = o || {};
+    var maxBytes = (o.maxMb || 100) * MB;
+    var elsewhere = ' Try Chrome or Edge, or compress it first (for example with HandBrake).';
+    if (file.size <= maxBytes) { return Promise.resolve(file); }
+    if (typeof VideoEncoder === 'undefined' || !MEDIABUNNY_SRC) {
+      return Promise.reject(new Error('This browser can’t compress video.' + elsewhere));
+    }
+    return loadMediabunny().then(function (M) {
+      var input = new M.Input({ formats: M.ALL_FORMATS, source: new M.BlobSource(file) });
+      var output = new M.Output({ format: new M.Mp4OutputFormat({ fastStart: 'in-memory' }), target: new M.BufferTarget() });
+      return Promise.all([input.computeDuration(), input.getPrimaryVideoTrack()]).then(function (found) {
+        var seconds = found[0], track = found[1];
+        if (!track || !seconds) { throw new Error('This browser can’t read that video.' + elsewhere); }
+        var bitrate = Math.min(VIDEO_MAX_BITRATE, maxBytes * 0.95 * 8 / seconds - AUDIO_ALLOWANCE);
+        if (bitrate < VIDEO_MIN_BITRATE) {
+          throw new Error('Too long to fit in ' + (maxBytes / MB) + ' MB and still look sharp (' + Math.max(1, Math.round(seconds / 60)) +
+                          ' min). Upload a shorter cut, or put the full video on YouTube and add it as an embed.');
+        }
+        var video = { codec: 'avc', quality: new M.Quality({ bitrate: Math.round(bitrate) }), forceTranscode: true };
+        var w = track.displayWidth, hgt = track.displayHeight, s = VIDEO_EDGE / Math.max(w, hgt);
+        if (s < 1) {   // H.264 wants even sizes
+          video.width = 2 * Math.round(w * s / 2);
+          video.height = 2 * Math.round(hgt * s / 2);
+          video.fit = 'fill';
+        }
+        return M.Conversion.init({ input: input, output: output, tracks: 'primary', video: video, showWarnings: false });
+      }).then(function (conversion) {
+        var lost = conversion.discardedTracks.filter(function (d) { return d.reason !== 'discarded_by_user'; });
+        if (!conversion.isValid || lost.length) {
+          var sound = lost.some(function (d) { return d.track.type === 'audio'; });
+          throw new Error('This browser can’t compress that video' + (sound ? ' without losing its sound.' : '.') + elsewhere);
+        }
+        if (o.onProgress) { conversion.onProgress = function (p) { o.onProgress(Math.min(99, Math.round(p * 100))); }; }
+        return conversion.execute();
+      }).then(function () {
+        return new File([output.target.buffer], renamed(file.name, '.mp4'), { type: 'video/mp4', lastModified: Date.now() });
+      }).finally(function () { input.dispose(); });
+    });
+  }
 
   function create(opts) {
     var API = opts.api;
@@ -280,6 +425,7 @@
     function note(text) { return h('p', { class: 'ed-note', text: text }); }
 
     // Image through the server (10 MB or less): POST <path>upload/<field>/
+    // o: maxMb, box (resize a bigger image to this first; see shrinkImage), wide, hint.
     function imageField(t, field, labelText, o) {
       o = o || {};
       var status = h('span', { class: 'ed-upload__status', role: 'status' });
@@ -302,10 +448,21 @@
       file.addEventListener('change', function () {
         var chosen = file.files && file.files[0];
         if (!chosen) { return; }
-        if (chosen.size > (o.maxMb || 10) * 1024 * 1024) { status.textContent = 'Too big: images can be up to ' + (o.maxMb || 10) + ' MB.'; file.value = ''; return; }
-        var form = new FormData();
-        form.append('file', chosen);
-        send(form);
+        var max = o.maxMb || 10;
+        // With o.box (the size Cloudinary keeps for this field), an image over the limit is resized first.
+        var ready = o.box ? shrinkImage(chosen, { maxMb: max, box: o.box }) : Promise.resolve(chosen);
+        if (o.box && chosen.size > max * MB) { status.textContent = 'Resizing…'; }
+        ready.then(function (upload) {
+          if (upload.size > max * MB) {
+            status.textContent = 'Too big: images can be up to ' + max + ' MB.' + (o.box ? ' This one couldn’t be resized here, so export it smaller.' : '');
+            file.value = '';
+            return;
+          }
+          var form = new FormData();
+          form.append('file', upload, upload.name);
+          send(form);
+          if (upload !== chosen) { status.textContent = 'Resized ' + sizeText(chosen.size) + ' → ' + sizeText(upload.size) + '. Uploading…'; }
+        });
       });
       var remove = t.item[field] && !isLocked(t, field) ? button('Remove', function () {
         var form = new FormData();
@@ -428,9 +585,10 @@
       h: h, clear: clear, api: api, setSave: setSave, queueSave: queueSave, flush: flush, flushAll: flushAll, act: act,
       input: input, select: select, toggle: toggle, segmented: segmented, chips: chips, imageField: imageField,
       button: button, iconButton: iconButton, note: note, wrap: wrap, grow: grow, fieldError: fieldError,
-      dragHandle: dragHandle, arrows: arrows, enableDrag: enableDrag, directUpload: directUpload
+      dragHandle: dragHandle, arrows: arrows, enableDrag: enableDrag, directUpload: directUpload,
+      shrinkImage: shrinkImage, shrinkVideo: shrinkVideo, sizeText: sizeText
     };
   }
 
-  window.StudioKit = { create: create, h: h };
+  window.StudioKit = { create: create, h: h, shrinkImage: shrinkImage, shrinkVideo: shrinkVideo };
 })();

@@ -152,6 +152,16 @@ def ser_project(p):
     return data
 
 
+def _image_box(model, field):
+    """The size Cloudinary keeps for an image field (its upload transformation), so Studio can
+    shrink an image that is over the free-plan limit to that size in the browser first.
+    None: the field keeps images at full size."""
+    for step in model._meta.get_field(field).options.get('transformation') or []:
+        if step.get('width') and step.get('height'):
+            return {'width': step['width'], 'height': step['height'], 'crop': step.get('crop', 'limit')}
+    return None
+
+
 def choices():
     return {
         'categories': [[c.pk, c.name] for c in Category.objects.all()],
@@ -159,6 +169,8 @@ def choices():
         'modes': MODES,
         'yearRange': YEAR_RANGE,
         'maxImageMb': MAX_IMAGE_MB,
+        'imageBoxes': {'thumbnail_image': _image_box(Projects, 'thumbnail_image'),
+                       'card': _image_box(ProjectCard, 'image'), 'photos': _image_box(ProjectPhoto, 'image')},
         'maxUploadMb': {kind: UPLOAD_KINDS[spec['upload']]['max_mb'] for kind, spec in MEDIA.items() if spec['upload']},
         'embedDomains': ALLOWED_EMBED_DOMAINS,
     }

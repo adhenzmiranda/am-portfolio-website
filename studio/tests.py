@@ -79,6 +79,8 @@ class AccessTests(StudioTestCase):
             self.assertEqual(res['X-Robots-Tag'], 'noindex, nofollow')
             self.assertIn('no-store', res['Cache-Control'])
             self.assertContains(res, 'studio/' + script)
+            # kit.js loads the video compressor from here, only when a video is over the limit.
+            self.assertContains(res, 'data-mediabunny="/static/vendor/mediabunny/mediabunny.min.js"')
             self.assertIn('csrftoken', res.cookies)
 
     def test_survey_tab_opens_the_right_survey(self):
@@ -392,6 +394,12 @@ class MediaTests(StudioTestCase):
         self.assertEqual(data['photos'][0]['caption'], 'A')
         self.assertEqual(data['embeds'][0]['src'], '')   # an embed that never passed the check gets no preview
         self.assertEqual(data['choices']['maxUploadMb'], {'photos': 10, 'videos': 100})
+        # Read from the fields' upload transformations, so the browser shrinks to what Cloudinary keeps.
+        self.assertEqual(data['choices']['imageBoxes'], {
+            'thumbnail_image': {'width': 600, 'height': 338, 'crop': 'fill'},
+            'card': {'width': 1200, 'height': 675, 'crop': 'fill'},
+            'photos': {'width': 1920, 'height': 1080, 'crop': 'limit'},
+        })
 
 
 class AboutTests(StudioTestCase):
