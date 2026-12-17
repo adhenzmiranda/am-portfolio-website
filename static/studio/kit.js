@@ -60,9 +60,14 @@
   var VIDEO_EDGE = 1920;       // the site never shows a video bigger than 1080p
   var VIDEO_MAX_BITRATE = 10e6;   // H.264 at 10 Mbps: as good as 1080p gets on the web
   var VIDEO_MIN_BITRATE = 1.5e6;  // below this it would look soft, so ask for a shorter cut instead
-  var AUDIO_ALLOWANCE = 320e3;    // room left for the soundtrack, which is copied as it is
-  // From <script src="kit.js" data-mediabunny="..."> in templates/studio/page.html (hashed in production).
-  var MEDIABUNNY_SRC = (document.currentScript && document.currentScript.dataset.mediabunny) || '';
+  var AUDIO_ALLOWANCE = 320e3;    // room left for the soundtrack
+  var AUDIO_BITRATE = 192e3;      // uncompressed sound (PCM from cameras) becomes AAC at this (Windows' own encoder tops out here)
+  var COMPRESSED_AUDIO = ['aac', 'mp3', 'opus', 'ac3', 'eac3'];   // copied as it is
+  // From <script src="kit.js" data-mediabunny="..." data-aac-encoder="..."> in templates/studio/page.html
+  // (hashed in production). Both load only when a video needs them.
+  var KIT_DATA = (document.currentScript && document.currentScript.dataset) || {};
+  var MEDIABUNNY_SRC = KIT_DATA.mediabunny || '';
+  var AAC_ENCODER_SRC = KIT_DATA.aacEncoder || '';
 
   function sizeText(bytes) { return (bytes / MB).toFixed(1) + ' MB'; }
 
@@ -131,28 +136,44 @@
     }).catch(function () { return file; });
   }
 
-  var mediabunny = null;
-  function loadMediabunny() {
-    if (window.Mediabunny) { return Promise.resolve(window.Mediabunny); }
-    if (!mediabunny) {
-      mediabunny = new Promise(function (resolve, reject) {
+  var scripts = {};
+  // Loads a vendored script once and resolves with the global it defines.
+  function loadScript(src, global) {
+    if (window[global]) { return Promise.resolve(window[global]); }
+    if (!scripts[src]) {
+      scripts[src] = new Promise(function (resolve, reject) {
         var script = document.createElement('script');
-        script.src = MEDIABUNNY_SRC;
-        script.onload = function () { if (window.Mediabunny) { resolve(window.Mediabunny); } else { script.onerror(); } };
+        script.src = src;
+        script.onload = function () { if (window[global]) { resolve(window[global]); } else { script.onerror(); } };
         script.onerror = function () {
-          mediabunny = null;
+          delete scripts[src];
           reject(new Error('Couldn’t load the video compressor. Check your connection and try again.'));
         };
         document.head.appendChild(script);
       });
     }
-    return mediabunny;
+    return scripts[src];
+  }
+
+  // Uncompressed sound has to become AAC. Most browsers encode AAC themselves; where this one can't
+  // for this track, Mediabunny's AAC add-on (FFmpeg's encoder in WASM, 1.1 MB) is loaded and registered once.
+  var aacAddOn = null;
+  function ensureAac(M, sound) {
+    var config = { numberOfChannels: sound.numberOfChannels, sampleRate: sound.sampleRate, bitrate: AUDIO_BITRATE };
+    return M.canEncodeAudio('aac', config).then(function (native) {
+      if (native || !AAC_ENCODER_SRC) { return; }
+      if (!aacAddOn) {
+        aacAddOn = loadScript(AAC_ENCODER_SRC, 'MediabunnyAacEncoder').then(function (A) { A.registerAacEncoder(); },
+                                                                         function (err) { aacAddOn = null; throw err; });
+      }
+      return aacAddOn;
+    });
   }
 
   // Resolves with `file` itself when it's within o.maxMb, or with an H.264 MP4 re-encoded in this
   // browser (WebCodecs, through static/vendor/mediabunny) to fit: at most 1920 px on the long
-  // edge, at the highest bitrate that fits (up to 10 Mbps). The soundtrack is copied untouched
-  // where MP4 can hold it. o.onProgress(percent) follows the encode. Rejects with a message when
+  // edge, at the highest bitrate that fits (up to 10 Mbps). Compressed sound is copied untouched;
+  // uncompressed sound (PCM, FLAC) becomes 192 kbps AAC, or it would take the picture's room. o.onProgress(percent) follows the encode. Rejects with a message when
   // the browser can't do it, or the video is too long to fit and still look good.
   function shrinkVideo(file, o) {
     o = o || {};
@@ -162,10 +183,14 @@
     if (typeof VideoEncoder === 'undefined' || !MEDIABUNNY_SRC) {
       return Promise.reject(new Error('This browser can’t compress video.' + elsewhere));
     }
-    return loadMediabunny().then(function (M) {
+    return loadScript(MEDIABUNNY_SRC, 'Mediabunny').then(function (M) {
       var input = new M.Input({ formats: M.ALL_FORMATS, source: new M.BlobSource(file) });
       var output = new M.Output({ format: new M.Mp4OutputFormat({ fastStart: 'in-memory' }), target: new M.BufferTarget() });
-      return Promise.all([input.computeDuration(), input.getPrimaryVideoTrack()]).then(function (found) {
+      var keepSound = true;
+      return Promise.all([input.computeDuration(), input.getPrimaryVideoTrack(), input.getPrimaryAudioTrack()]).then(function (found) {
+        keepSound = !found[2] || COMPRESSED_AUDIO.indexOf(found[2].codec) !== -1;
+        return keepSound ? found : ensureAac(M, found[2]).then(function () { return found; });
+      }).then(function (found) {
         var seconds = found[0], track = found[1];
         if (!track || !seconds) { throw new Error('This browser can’t read that video.' + elsewhere); }
         var bitrate = Math.min(VIDEO_MAX_BITRATE, maxBytes * 0.95 * 8 / seconds - AUDIO_ALLOWANCE);
@@ -180,7 +205,8 @@
           video.height = 2 * Math.round(hgt * s / 2);
           video.fit = 'fill';
         }
-        return M.Conversion.init({ input: input, output: output, tracks: 'primary', video: video, showWarnings: false });
+        var audio = keepSound ? {} : { codec: 'aac', quality: new M.Quality({ bitrate: AUDIO_BITRATE }) };
+        return M.Conversion.init({ input: input, output: output, tracks: 'primary', video: video, audio: audio, showWarnings: false });
       }).then(function (conversion) {
         var lost = conversion.discardedTracks.filter(function (d) { return d.reason !== 'discarded_by_user'; });
         if (!conversion.isValid || lost.length) {
@@ -515,6 +541,14 @@
       }).then(function (ref) { uploading -= 1; return ref; }, function (err) { uploading -= 1; throw err; });
     }
 
+    // Compressing counts as uploading, so leaving mid-way asks first (a video can take minutes).
+    function busyWhile(shrink) {
+      return function (file, o) {
+        uploading += 1;
+        return shrink(file, o).then(function (out) { uploading -= 1; return out; }, function (err) { uploading -= 1; throw err; });
+      };
+    }
+
     window.addEventListener('beforeunload', function (e) {
       if (uploading) { e.preventDefault(); e.returnValue = ''; }
     });
@@ -586,7 +620,7 @@
       input: input, select: select, toggle: toggle, segmented: segmented, chips: chips, imageField: imageField,
       button: button, iconButton: iconButton, note: note, wrap: wrap, grow: grow, fieldError: fieldError,
       dragHandle: dragHandle, arrows: arrows, enableDrag: enableDrag, directUpload: directUpload,
-      shrinkImage: shrinkImage, shrinkVideo: shrinkVideo, sizeText: sizeText
+      shrinkImage: busyWhile(shrinkImage), shrinkVideo: busyWhile(shrinkVideo), sizeText: sizeText
     };
   }
 

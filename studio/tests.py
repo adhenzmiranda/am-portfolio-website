@@ -81,6 +81,7 @@ class AccessTests(StudioTestCase):
             self.assertContains(res, 'studio/' + script)
             # kit.js loads the video compressor from here, only when a video is over the limit.
             self.assertContains(res, 'data-mediabunny="/static/vendor/mediabunny/mediabunny.min.js"')
+            self.assertContains(res, 'data-aac-encoder="/static/vendor/mediabunny/mediabunny-aac-encoder.min.js"')
             self.assertIn('csrftoken', res.cookies)
 
     def test_survey_tab_opens_the_right_survey(self):
